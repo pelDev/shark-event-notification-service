@@ -14,11 +14,14 @@ type AttendeeTicketPurchaseEmailData struct {
 	EventTitle   string         `json:"event_title"`
 	TicketType   string         `json:"ticket_type"`
 	Date         string         `json:"date"`
+	StartsRaw    string         `json:"starts_raw"`
+	EndsRaw      string         `json:"ends_raw"`
 	Amount       string         `json:"amount"`
 	IsRSVP       bool           `json:"is_rsvp"`
 	Location     *string        `json:"location"`
 	Admits       int            `json:"admits"`
 	AdmitsDesc   string         `json:"admits_desc"`
+	OccurrenceID string         `json:"occurrence_id"`
 	ExtraMessage *template.HTML `json:"extra_message"`
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/commitshark/notification-svc/internal/domain"
+	"github.com/commitshark/notification-svc/internal/domain/templates"
 )
 
 type BlogForgerEmailProvider struct {
@@ -58,6 +59,18 @@ func (p *BlogForgerEmailProvider) Send(n *domain.Notification, isMarketing bool)
 		"senderId":  p.SenderID,
 	}
 
+	extraPayload, err := p.getExtraVariablesForPayload(n)
+	if err != nil {
+		return "", err
+	}
+
+	if extraPayload != nil {
+		for k, v := range *extraPayload {
+			payload[k] = v
+		}
+	}
+
+	log.Println("Blogforger Payload")
 	log.Println(payload)
 
 	payloadBytes, err := json.Marshal(payload)
@@ -66,6 +79,9 @@ func (p *BlogForgerEmailProvider) Send(n *domain.Notification, isMarketing bool)
 	}
 
 	url := p.URL + fmt.Sprintf("/api/v1/emails/%s/send", emailID)
+
+	log.Println("URL")
+	log.Println(url)
 
 	req, err := http.NewRequest("POST", url, bytes.NewReader(payloadBytes))
 	if err != nil {
@@ -90,6 +106,40 @@ func (p *BlogForgerEmailProvider) Send(n *domain.Notification, isMarketing bool)
 	}
 
 	return fmt.Sprintf("email sent via blogforger provider: %v", responseBody), nil
+}
+
+func (p *BlogForgerEmailProvider) getExtraVariablesForPayload(n *domain.Notification) (*map[string]any, error) {
+	log.Printf("Get Extra payload for notification type: %s\n", n.Content.Type)
+
+	switch n.Content.Type {
+	case "ticket_ready":
+		var data templates.EmailTemplateData
+		if err := templates.ParseTemplateData("ticket-ready", *n.Content.Data, &data); err != nil {
+			return nil, err
+		}
+
+		emailData, ok := data.(*templates.AttendeeTicketPurchaseEmailData)
+		if !ok {
+			return nil, fmt.Errorf("unexpected template data type %T for ticket_ready", data)
+		}
+
+		extra := map[string]any{
+			"calendarInvite": map[string]any{
+				"type":     "publish",
+				"id":       emailData.OccurrenceID,
+				"name":     "Eventor Nigeria Events",
+				"start":    emailData.StartsRaw,
+				"end":      emailData.EndsRaw,
+				"summary":  fmt.Sprintf("Event: %s", emailData.EventTitle),
+				"location": emailData.Location,
+				"timezone": "Africa/Lagos",
+			},
+		}
+
+		return &extra, nil
+	default:
+		return nil, nil
+	}
 }
 
 func (p *BlogForgerEmailProvider) Supports(notificationType domain.NotificationType) bool {

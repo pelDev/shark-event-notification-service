@@ -77,6 +77,7 @@ func createTables(db *sql.DB) error {
 		data TEXT, -- JSON data
 		html TEXT,
 		template TEXT,
+		content_type TEXT,
 		status TEXT NOT NULL,
 		provider_response TEXT,
 		created_at DATETIME NOT NULL,
@@ -113,25 +114,30 @@ func createTables(db *sql.DB) error {
 	}
 
 	// Migrate existing table if column doesn't exist
-	if err := migrateAddIsMarketing(tx); err != nil {
+	if err := addColumnIfNotExists(tx, "is_marketing", "INTEGER DEFAULT 0"); err != nil {
 		return fmt.Errorf("failed to migrate is_marketing: %w", err)
+	}
+
+	if err := addColumnIfNotExists(tx, "content_type", "TEXT"); err != nil {
+		return fmt.Errorf("failed to migrate content_type: %w", err)
 	}
 
 	return tx.Commit()
 }
 
-func migrateAddIsMarketing(tx *sql.Tx) error {
-	// SQLite has no IF NOT EXISTS for columns, so check information_schema equivalent
+// addColumnIfNotExists adds a column to the notifications table when missing.
+// SQLite has no IF NOT EXISTS for columns, so check pragma_table_info first.
+func addColumnIfNotExists(tx *sql.Tx, column, definition string) error {
 	var count int
-	err := tx.QueryRow(`
-		SELECT COUNT(*) FROM pragma_table_info('notifications') WHERE name = 'is_marketing'
-	`).Scan(&count)
+	err := tx.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('notifications') WHERE name = ?`, column,
+	).Scan(&count)
 	if err != nil {
 		return err
 	}
 
 	if count == 0 {
-		_, err = tx.Exec(`ALTER TABLE notifications ADD COLUMN is_marketing INTEGER DEFAULT 0`)
+		_, err = tx.Exec(fmt.Sprintf(`ALTER TABLE notifications ADD COLUMN %s %s`, column, definition))
 		if err != nil {
 			return err
 		}
@@ -143,7 +149,7 @@ func migrateAddIsMarketing(tx *sql.Tx) error {
 func scanNotification(rows *sql.Rows) (*domain.Notification, error) {
 	var n domain.Notification
 	var recipientID string
-	var recipientEmail, recipientPhone, recipientDevice, html, template sql.NullString
+	var recipientEmail, recipientPhone, recipientDevice, html, template, contentType sql.NullString
 	var title, statusStr, typeStr string
 	var body, dataJSON sql.NullString
 	var providerResponse sql.NullString
@@ -153,7 +159,7 @@ func scanNotification(rows *sql.Rows) (*domain.Notification, error) {
 	err := rows.Scan(
 		&n.ID, &typeStr, &recipientID, &recipientEmail, &recipientPhone, &recipientDevice,
 		&title, &body, &dataJSON, &html, &template, &statusStr, &providerResponse,
-		&createdAtStr, &sentAtStr, &n.RetryCount, &n.MaxRetries, &n.IsMarketing, &n.Version,
+		&createdAtStr, &sentAtStr, &n.RetryCount, &n.MaxRetries, &n.IsMarketing, &n.Version, &contentType,
 	)
 	if err != nil {
 		return nil, err
@@ -196,6 +202,7 @@ func scanNotification(rows *sql.Rows) (*domain.Notification, error) {
 		Data:     &data,
 		HTML:     utils.SqlNullableString(html),
 		Template: utils.SqlNullableString(template),
+		Type:     contentType.String,
 	}
 
 	n.Type = domain.NotificationType(typeStr)
@@ -215,8 +222,8 @@ func (r *SQLiteNotificationRepository) Save(ctx context.Context, notification *d
 INSERT INTO notifications (
     id, type, recipient_id, recipient_email, recipient_phone,
     recipient_device, title, body, data, status, provider_response,
-    created_at, sent_at, retry_count, max_retries, html, template, is_marketing, version
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    created_at, sent_at, retry_count, max_retries, html, template, is_marketing, version, content_type
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     status = excluded.status,
     provider_response = excluded.provider_response,
@@ -260,6 +267,7 @@ WHERE version = ?
 		notification.Content.Template,
 		notification.IsMarketing,
 		notification.Version,
+		notification.Content.Type,
 		notification.Version - 1, // For optimistic locking
 	}
 
@@ -300,7 +308,8 @@ func (r *SQLiteNotificationRepository) FindByID(ctx context.Context, id string) 
 		retry_count,
 		max_retries,
 		is_marketing,
-		version
+		version,
+		content_type
 	FROM notifications 
 	WHERE id = ?
 	`
@@ -309,7 +318,7 @@ func (r *SQLiteNotificationRepository) FindByID(ctx context.Context, id string) 
 
 	var n domain.Notification
 	var recipientID string
-	var recipientEmail, recipientPhone, recipientDevice, html, template sql.NullString
+	var recipientEmail, recipientPhone, recipientDevice, html, template, contentType sql.NullString
 	var title, statusStr, typeStr string
 	var body, dataJSON sql.NullString
 	var providerResponse sql.NullString
@@ -320,7 +329,7 @@ func (r *SQLiteNotificationRepository) FindByID(ctx context.Context, id string) 
 	err := row.Scan(
 		&n.ID, &typeStr, &recipientID, &recipientEmail, &recipientPhone, &recipientDevice,
 		&title, &body, &dataJSON, &html, &template, &statusStr, &providerResponse,
-		&createdAtStr, &sentAtStr, &n.RetryCount, &n.MaxRetries, &n.IsMarketing, &n.Version,
+		&createdAtStr, &sentAtStr, &n.RetryCount, &n.MaxRetries, &n.IsMarketing, &n.Version, &contentType,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("notification not found: %s", id)
@@ -365,6 +374,7 @@ func (r *SQLiteNotificationRepository) FindByID(ctx context.Context, id string) 
 		Data:     &data,
 		HTML:     utils.SqlNullableString(html),
 		Template: utils.SqlNullableString(template),
+		Type:     contentType.String,
 	}
 
 	n.Type = domain.NotificationType(typeStr)
@@ -528,7 +538,8 @@ func (r *SQLiteNotificationRepository) PaginatedList(ctx context.Context, page i
             retry_count,
             max_retries,
             is_marketing,
-            version
+            version,
+            content_type
     ` + baseQuery + whereClause + `
         ORDER BY created_at DESC
         LIMIT ? OFFSET ?

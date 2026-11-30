@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"log"
 )
 
 type UserContactInfo struct {
@@ -30,6 +31,7 @@ func NewRecipient(id string, email, phone, deviceId *string) (*Recipient, error)
 }
 
 type Content struct {
+	Type     string                  `json:"type"`
 	Title    string                  `json:"title"`
 	Body     *string                 `json:"body,omitempty"`
 	Data     *map[string]interface{} `json:"data,omitempty"`
@@ -37,7 +39,9 @@ type Content struct {
 	Template *string                 `json:"template,omitempty"`
 }
 
-func NewContent(title string, body *string, data *map[string]interface{}, html, template *string) (*Content, error) {
+func NewContent(title, notificationType string, body *string, data *map[string]interface{}, html, template *string) (*Content, error) {
+	log.Printf("Create notification content for type: %s\n", notificationType)
+
 	if title == "" {
 		return nil, errors.New("title and body cannot be empty")
 	}
@@ -52,5 +56,6 @@ func NewContent(title string, body *string, data *map[string]interface{}, html, 
 		Data:     data,
 		HTML:     html,
 		Template: template,
+		Type:     notificationType,
 	}, nil
 }

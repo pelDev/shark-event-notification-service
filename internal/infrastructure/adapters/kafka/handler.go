@@ -53,6 +53,7 @@ func (h *KafkaMessageHandler) HandleMessage(ctx context.Context, ev events.Domai
 
 	content, err := domain.NewContent(
 		payload.Subject,
+		payload.Type,
 		payload.Message,
 		payload.Data,
 		payload.HTML,
