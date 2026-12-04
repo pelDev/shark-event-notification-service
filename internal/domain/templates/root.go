@@ -20,6 +20,13 @@ func ParseTemplateData(templateName string, data map[string]interface{}, out *Em
 	}
 
 	switch templateName {
+	case "promoter-api-sale":
+		var result PromoterKeySaleData
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return fmt.Errorf("failed to unmarshal promoter key sale data: %w", err)
+		}
+		*out = &result
+		return nil
 	case "user_plan_activated":
 		var result UserPlanActivatedData
 		if err := json.Unmarshal(raw, &result); err != nil {
