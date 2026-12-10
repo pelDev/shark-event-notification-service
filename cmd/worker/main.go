@@ -67,18 +67,19 @@ func main() {
 	// Start retry worker
 	go startRetryWorker(ctx, notificationService, cfg.Service)
 
-	// Start Kafka consumer
+	// Start Kafka consumer. Any return before shutdown is fatal.
+	consumerErr := make(chan error, 1)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("Kafka consumer panic: %v", r)
-				cancel()
+				consumerErr <- fmt.Errorf("kafka consumer panic: %v", r)
 			}
 		}()
-		if err := consumer.Start(ctx); err != nil {
-			log.Printf("Kafka consumer error: %v", err)
-			cancel()
+		err := consumer.Start(ctx)
+		if err == nil && ctx.Err() == nil {
+			err = fmt.Errorf("kafka consumer stopped unexpectedly")
 		}
+		consumerErr <- err
 	}()
 
 	router := infrahttp.NewRouter(repo)
@@ -98,8 +99,22 @@ func main() {
 		serverErr <- server.ListenAndServe()
 	}()
 
-	sig := waitForShutdown()
-	log.Printf("Received signal: %v", sig)
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	exitCode := 0
+	serverDone := false
+	select {
+	case sig := <-sigChan:
+		log.Printf("Received signal: %v", sig)
+	case err := <-consumerErr:
+		log.Printf("Kafka consumer failed: %v", err)
+		exitCode = 1
+	case err := <-serverErr:
+		serverDone = true
+		log.Printf("HTTP server failed: %v", err)
+		exitCode = 1
+	}
 
 	cancel() // stop workers (kafka, retry, etc.)
 
@@ -113,8 +128,19 @@ func main() {
 	}
 
 	// Wait for server goroutine to exit
-	if err := <-serverErr; err != nil && err != http.ErrServerClosed {
-		log.Fatalf("Server failed: %v", err)
+	if !serverDone {
+		if err := <-serverErr; err != nil && err != http.ErrServerClosed {
+			log.Printf("Server failed: %v", err)
+			exitCode = 1
+		}
+	}
+
+	if exitCode != 0 {
+		// Explicit cleanup since os.Exit skips deferred calls.
+		conn.Close()
+		repo.Close()
+		log.Println("Exiting with error to trigger restart")
+		os.Exit(exitCode)
 	}
 
 	log.Println("Shutdown complete")
@@ -137,10 +163,4 @@ func startRetryWorker(ctx context.Context, service *services.NotificationService
 			}
 		}
 	}
-}
-
-func waitForShutdown() os.Signal {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	return <-sigChan
 }

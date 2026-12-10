@@ -3,11 +3,11 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	config "github.com/commitshark/notification-svc/internal"
@@ -16,6 +16,13 @@ import (
 )
 
 const COMMIT_BATCH_SIZE = 2
+
+const (
+	healthCheckInterval       = 10 * time.Second
+	healthCheckTimeout        = 5 * time.Second
+	maxFailedHealthChecks     = 3
+	maxConsecutiveFetchErrors = 10
+)
 
 type KafkaConsumer struct {
 	reader        *kafka.Reader
@@ -53,56 +60,125 @@ func NewKafkaConsumer(
 	}
 }
 
+// Start consumes messages until ctx is cancelled (returns nil) or the consumer
+// hits an unrecoverable condition (returns a non-nil error) such as the brokers
+// being unreachable for too long or the reader being closed. Callers should
+// treat a non-nil error as fatal so the process can be restarted.
 func (c *KafkaConsumer) Start(ctx context.Context) error {
 	c.logger.Printf("Starting Kafka consumer for topic: %s", c.topic)
+	defer c.reader.Close()
 
-	// Handle graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	runCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 
-	go func() {
-		<-sigChan
-		c.logger.Println("Shutdown signal received")
-		c.reader.Close()
-	}()
+	// kafka-go retries broker failures internally and FetchMessage just blocks,
+	// so actively probe the brokers to detect an outage.
+	go c.monitorBrokers(runCtx, stop)
 
 	var toCommit []kafka.Message
+	consecutiveErrors := 0
 
+	for {
+		msg, err := c.reader.FetchMessage(runCtx)
+		if err != nil {
+			if ctx.Err() != nil {
+				c.logger.Println("Context cancelled, stopping consumer")
+				return nil
+			}
+			if cause := context.Cause(runCtx); cause != nil {
+				return cause
+			}
+			if errors.Is(err, io.EOF) {
+				return fmt.Errorf("kafka reader closed unexpectedly: %w", err)
+			}
+
+			consecutiveErrors++
+			c.logger.Printf("Error fetching message (%d/%d): %v", consecutiveErrors, maxConsecutiveFetchErrors, err)
+			if consecutiveErrors >= maxConsecutiveFetchErrors {
+				return fmt.Errorf("kafka fetch failed %d times in a row: %w", consecutiveErrors, err)
+			}
+
+			select {
+			case <-runCtx.Done():
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		consecutiveErrors = 0
+
+		// Process message
+		if err := c.processMessage(runCtx, msg); err != nil {
+			c.logger.Printf("Failed to process message: %v", err)
+			// TODO: send to DLQ
+			continue
+		}
+
+		// Batch Commit offset
+		toCommit = append(toCommit, msg)
+
+		if len(toCommit) >= COMMIT_BATCH_SIZE {
+			if err := c.reader.CommitMessages(runCtx, toCommit...); err != nil {
+				c.logger.Printf("Failed to commit message: %v", err)
+			} else {
+				c.logger.Printf("%v message(s) committed to kafka", len(toCommit))
+			}
+			toCommit = nil
+		}
+	}
+}
+
+// monitorBrokers periodically dials the configured brokers and cancels the
+// consumer with an error once none of them are reachable for
+// maxFailedHealthChecks consecutive checks.
+func (c *KafkaConsumer) monitorBrokers(ctx context.Context, stop context.CancelCauseFunc) {
+	ticker := time.NewTicker(healthCheckInterval)
+	defer ticker.Stop()
+
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
-			c.logger.Println("Context cancelled, stopping consumer")
-			return c.reader.Close()
-		default:
-			msg, err := c.reader.FetchMessage(ctx)
-			if err != nil {
-				if err == context.Canceled {
-					return nil
-				}
-				c.logger.Printf("Error fetching message: %v", err)
-				time.Sleep(time.Second)
-				continue
-			}
+			return
+		case <-ticker.C:
+		}
 
-			// Process message
-			if err := c.processMessage(ctx, msg); err != nil {
-				c.logger.Printf("Failed to process message: %v", err)
-				// TODO: send to DLQ
-				continue
+		err := c.pingBrokers(ctx)
+		if err == nil {
+			if failures > 0 {
+				c.logger.Println("Kafka brokers reachable again")
 			}
+			failures = 0
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
 
-			// Batch Commit offset
-			toCommit = append(toCommit, msg)
-
-			if len(toCommit) >= COMMIT_BATCH_SIZE {
-				if err := c.reader.CommitMessages(ctx, msg); err != nil {
-					c.logger.Printf("Failed to commit message: %v", err)
-				}
-				c.logger.Printf("%v message(s) committed to kafka", len(toCommit))
-				toCommit = nil
-			}
+		failures++
+		c.logger.Printf("Kafka health check failed (%d/%d): %v", failures, maxFailedHealthChecks, err)
+		if failures >= maxFailedHealthChecks {
+			stop(fmt.Errorf("kafka brokers unreachable after %d health checks: %w", failures, err))
+			return
 		}
 	}
+}
+
+func (c *KafkaConsumer) pingBrokers(ctx context.Context) error {
+	var lastErr error
+	for _, broker := range c.brokers {
+		dialCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+		conn, err := kafka.DialContext(dialCtx, "tcp", broker)
+		if err == nil {
+			_, err = conn.Brokers()
+			conn.Close()
+		}
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+	}
+	return lastErr
 }
 
 func (c *KafkaConsumer) processMessage(ctx context.Context, msg kafka.Message) error {

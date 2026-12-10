@@ -14,8 +14,8 @@ type AttendeeTicketPurchaseEmailData struct {
 	EventTitle   string         `json:"event_title"`
 	TicketType   string         `json:"ticket_type"`
 	Date         string         `json:"date"`
-	StartsRaw    string         `json:"starts_raw"`
-	EndsRaw      string         `json:"ends_raw"`
+	StartsRaw    time.Time      `json:"starts_raw"`
+	EndsRaw      time.Time      `json:"ends_raw"`
 	Amount       string         `json:"amount"`
 	IsRSVP       bool           `json:"is_rsvp"`
 	Location     *string        `json:"location"`
