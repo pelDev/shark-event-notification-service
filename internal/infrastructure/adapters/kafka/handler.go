@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/commitshark/notification-svc/internal/domain"
 	"github.com/commitshark/notification-svc/internal/domain/events"
 	"github.com/commitshark/notification-svc/internal/domain/ports"
+	"github.com/google/uuid"
 )
 
 // KafkaMessageHandler adapts Kafka messages to application service
@@ -35,22 +37,6 @@ func (h *KafkaMessageHandler) HandleMessage(ctx context.Context, ev events.Domai
 		return fmt.Errorf("notification[%s]: invalid payload: %w", ev.ID, err)
 	}
 
-	user, err := h.userDataSource.GetContactInfo(ctx, payload.UserID)
-	if err != nil {
-		return fmt.Errorf("notification[%s]: getContactInfo failed: %w, user: %s", ev.ID, err, payload.UserID)
-	}
-
-	// Convert to domain objects
-	recipient, err := domain.NewRecipient(
-		payload.UserID,
-		&user.Email,
-		user.Phone,
-		user.DeviceID,
-	)
-	if err != nil {
-		return fmt.Errorf("notification[%s]: invalid content: %w", ev.ID, err)
-	}
-
 	content, err := domain.NewContent(
 		payload.Subject,
 		payload.Type,
@@ -68,13 +54,60 @@ func (h *KafkaMessageHandler) HandleMessage(ctx context.Context, ev events.Domai
 		isShell = 1
 	}
 
-	// Process through application service
+	userIDs := payload.RecipientIDs()
+	if len(userIDs) == 0 {
+		return fmt.Errorf("notification[%s]: no recipient (user_id or user_ids) provided", ev.ID)
+	}
+
+	// Single recipient keeps the event ID as notification ID (backward compatible).
+	// Multiple recipients each get a deterministic ID derived from event ID + user ID,
+	// since the notification ID is the primary key.
+	multi := len(userIDs) > 1
+
+	var errs []error
+	for _, userID := range userIDs {
+		notificationID := ev.ID
+		if multi {
+			notificationID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(ev.ID+":"+userID)).String()
+		}
+
+		if err := h.notifyUser(ctx, notificationID, userID, payload.Channel, *content, isShell); err != nil {
+			err = fmt.Errorf("notification[%s]: user %s: %w", ev.ID, userID, err)
+			h.logger.Println(err)
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func (h *KafkaMessageHandler) notifyUser(
+	ctx context.Context,
+	notificationID, userID, channel string,
+	content domain.Content,
+	isShell int,
+) error {
+	user, err := h.userDataSource.GetContactInfo(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("getContactInfo failed: %w", err)
+	}
+
+	recipient, err := domain.NewRecipient(
+		userID,
+		&user.Email,
+		user.Phone,
+		user.DeviceID,
+	)
+	if err != nil {
+		return fmt.Errorf("invalid recipient: %w", err)
+	}
+
 	return h.service.ProcessNotification(
 		ctx,
-		ev.ID,
-		domain.NotificationType(payload.Channel),
+		notificationID,
+		domain.NotificationType(channel),
 		*recipient,
-		*content,
+		content,
 		3,
 		isShell,
 	)

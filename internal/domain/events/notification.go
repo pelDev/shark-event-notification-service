@@ -6,9 +6,10 @@ import (
 )
 
 type NotificationMessagePayload struct {
-	Type    string `json:"type"` // e.g. "ticket.created"
-	Channel string `json:"channel"`
-	UserID  string `json:"user_id"` // the user being notified
+	Type    string   `json:"type"` // e.g. "ticket.created"
+	Channel string   `json:"channel"`
+	UserID  string   `json:"user_id"`            // the user being notified
+	UserIDs []string `json:"user_ids,omitempty"` // additional users to notify
 
 	Subject  string  `json:"subject"`
 	Message  *string `json:"message,omitempty"`  // plain text body
@@ -18,7 +19,27 @@ type NotificationMessagePayload struct {
 	Data *map[string]any `json:"data,omitempty"` // metadata payload
 }
 
+// RecipientIDs returns the de-duplicated, non-empty user IDs from UserID and UserIDs.
+func (m *NotificationMessagePayload) RecipientIDs() []string {
+	seen := make(map[string]struct{}, len(m.UserIDs)+1)
+	ids := make([]string, 0, len(m.UserIDs)+1)
+	for _, id := range append([]string{m.UserID}, m.UserIDs...) {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 func (m *NotificationMessagePayload) Validate() error {
+	if len(m.RecipientIDs()) == 0 {
+		return fmt.Errorf("user_id or user_ids is required")
+	}
 	if m.Subject == "" {
 		return fmt.Errorf("content.title is required")
 	}
